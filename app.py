@@ -7,7 +7,7 @@ import gradio as gr
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from analyzer import extract_metadata, generate_code_stream, execute_code, package_zip
+from analyzer import extract_metadata, generate_code_stream, execute_code, package_zip, fix_code_stream, CodeExecutionError
 
 # State
 _last_workdir = None
@@ -99,14 +99,45 @@ def analyze(csv_file, lang):
             log += f"   → {code_lines}行のコードが生成されました\n"
         yield log, None, gr.update(visible=False)
 
-        # Step 3: Execute
-        if lang == "English":
-            log += "\n⚙️ Executing analysis code...\n"
-        else:
-            log += "\n⚙️ 分析コードを実行中...\n"
-        yield log, None, gr.update(visible=False)
+        # Step 3: Execute (with auto-retry on failure)
+        max_retries = 2
+        for attempt in range(max_retries + 1):
+            if lang == "English":
+                log += "\n⚙️ Executing analysis code...\n"
+            else:
+                log += "\n⚙️ 分析コードを実行中...\n"
+            yield log, None, gr.update(visible=False)
 
-        workdir = execute_code(code, csv_file)
+            try:
+                workdir = execute_code(code, csv_file)
+                break  # success
+            except CodeExecutionError as exc:
+                if attempt >= max_retries:
+                    raise RuntimeError(f"Code execution failed after {max_retries + 1} attempts:\n{exc.stderr}")
+
+                if lang == "English":
+                    log += f"\n⚠️ Execution error (attempt {attempt + 1}/{max_retries + 1}). Auto-fixing...\n"
+                else:
+                    log += f"\n⚠️ 実行エラー（{attempt + 1}/{max_retries + 1}回目）。自動修正中...\n"
+                yield log, None, gr.update(visible=False)
+
+                fixed_code = None
+                for status, result_code in fix_code_stream(exc.code, exc.stderr, lang=lang):
+                    yield log + status + "\n", None, gr.update(visible=False)
+                    if result_code is not None:
+                        fixed_code = result_code
+
+                if fixed_code is None:
+                    raise RuntimeError("Auto-fix failed: no code returned.")
+
+                code = fixed_code
+                code_lines = code.count("\n") + 1
+                if lang == "English":
+                    log += f"   → Fixed code: {code_lines} lines\n"
+                else:
+                    log += f"   → 修正コード: {code_lines}行\n"
+                yield log, None, gr.update(visible=False)
+
         html_files = sorted(f for f in os.listdir(workdir) if f.endswith(".html"))
         if lang == "English":
             log += f"   → Generated {len(html_files)} HTML files\n"

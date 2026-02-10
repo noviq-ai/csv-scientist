@@ -1,0 +1,23 @@
+[project]
+name = "csv-scientist"
+version = "0.1.0"
+description = "Upload any CSV and get an interactive Plotly analysis dashboard — powered by Claude Code CLI"
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.10"
+authors = [
+    { name = "noviq-ai" },
+]
+dependencies = [
+    "gradio>=5.0",
+    "pandas",
+    "plotly",
+    "numpy",
+    "scipy",
+    "Pillow",
+    "uvicorn",
+    "fastapi",
+]
+
+[project.urls]
+Repository = "https://github.com/noviq-ai/csv-scientist"

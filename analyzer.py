@@ -240,12 +240,129 @@ def execute_code(code: str, csv_path: str) -> str:
         timeout=180,
     )
 
-    log = result.stdout
     if result.returncode != 0:
-        log += f"\n\n=== STDERR ===\n{result.stderr}"
-        raise RuntimeError(f"Code execution error:\n{log}")
+        stderr = result.stderr or ""
+        raise CodeExecutionError(code, stderr, workdir)
 
     return workdir
+
+
+class CodeExecutionError(Exception):
+    """Raised when generated code fails. Carries info for auto-retry."""
+
+    def __init__(self, code: str, stderr: str, workdir: str):
+        self.code = code
+        self.stderr = stderr
+        self.workdir = workdir
+        super().__init__(f"Code execution error:\n{stderr}")
+
+
+# ---------------------------------------------------------------------------
+# 3b. Auto-fix: send error back to Claude CLI for a corrected version
+# ---------------------------------------------------------------------------
+
+def fix_code_stream(
+    code: str, stderr: str, lang: str = "English"
+) -> Generator[tuple[str, str | None], None, None]:
+    """
+    Send the broken code + error to Claude CLI and get a fixed version.
+    Same streaming/spinner pattern as generate_code_stream.
+    """
+    prompt = (
+        "The following Python code failed with the error below. "
+        "Fix the code and return the COMPLETE corrected script in a single ```python ... ``` block. "
+        "Do NOT write any text outside the code block.\n\n"
+        f"## Error\n```\n{stderr[-2000:]}\n```\n\n"
+        f"## Code\n```python\n{code}\n```"
+    )
+
+    proc = subprocess.Popen(
+        ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    state = {"full_text": "", "char_count": 0, "done": False, "error": None}
+    lock = threading.Lock()
+
+    def _read_stdout():
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                etype = event.get("type", "")
+                if etype == "assistant":
+                    msg = event.get("message", {})
+                    for block in msg.get("content", []):
+                        if block.get("type") == "text":
+                            with lock:
+                                state["full_text"] = block["text"]
+                                state["char_count"] = len(block["text"])
+                elif etype == "result":
+                    with lock:
+                        state["full_text"] = event.get("result", state["full_text"])
+            proc.wait(timeout=10)
+            if proc.returncode != 0:
+                err = proc.stderr.read()
+                with lock:
+                    state["error"] = f"Claude CLI error (rc={proc.returncode}):\n{err}"
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            with lock:
+                state["error"] = "Claude CLI timed out"
+        except Exception as e:
+            with lock:
+                state["error"] = str(e)
+        finally:
+            with lock:
+                state["done"] = True
+
+    reader = threading.Thread(target=_read_stdout, daemon=True)
+    reader.start()
+
+    spinner_idx = 0
+    prev_chars = 0
+    elapsed = 0
+
+    while True:
+        time.sleep(0.5)
+        elapsed += 0.5
+        with lock:
+            done = state["done"]
+            error = state["error"]
+            char_count = state["char_count"]
+        spinner = _SPINNER[spinner_idx % len(_SPINNER)]
+        spinner_idx += 1
+        if char_count > 0 and char_count != prev_chars:
+            yield (f"   {spinner} fixing ({char_count} chars)", None)
+            prev_chars = char_count
+        else:
+            mins = int(elapsed) // 60
+            secs = int(elapsed) % 60
+            time_str = f"{mins}:{secs:02d}" if mins > 0 else f"{secs}s"
+            yield (f"   {spinner} fixing code... ({time_str})", None)
+        if done:
+            break
+
+    reader.join(timeout=5)
+    if error:
+        raise RuntimeError(error)
+
+    full_text = state["full_text"]
+    match = re.search(r"```python\s*\n(.*?)```", full_text, re.DOTALL)
+    if not match:
+        match = re.search(r"```\s*\n(.*?)```", full_text, re.DOTALL)
+    if not match:
+        raise RuntimeError("Failed to extract fixed code from Claude CLI output.")
+
+    fixed_code = match.group(1)
+    yield (f"   → Fixed code: {fixed_code.count(chr(10)) + 1} lines", fixed_code)
 
 
 # ---------------------------------------------------------------------------

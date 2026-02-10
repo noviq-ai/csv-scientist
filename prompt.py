@@ -123,6 +123,13 @@ for fname, _ in nav_items:
         f.write(html)
 ```
 
+### NaN / Null Handling (CRITICAL)
+- ALWAYS use `.dropna()` before operations that fail on NaN (e.g., `len()`, string methods)
+- For text length: `df["col"].dropna().astype(str).str.len()` — NEVER `df["col"].astype(str).apply(len)`
+- For date parsing: always pass `format` param or use `errors="coerce"` AND `.dropna()` after
+- For groupby: use `dropna=False` or filter NaN before grouping
+- Assume ANY column may contain NaN values
+
 ### Error Handling
 - Skip charts when data is insufficient (e.g., no date column for time series)
 - Wrap each chart in try/except, continue on failure
