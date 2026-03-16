@@ -1,291 +1,338 @@
-"""CSV Auto-Analyzer - Gradio UI with FastAPI custom routes"""
+"""CSV Auto-Analyzer - Streamlit UI"""
 
 import json
 import os
+import tempfile
+from collections import defaultdict
+from functools import partial
 
-import gradio as gr
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
-from analyzer import extract_metadata, generate_code_stream, execute_code, package_zip, fix_code_stream, CodeExecutionError
+import pandas as pd
+import plotly.io as pio
+import streamlit as st
+from analyzer import (
+    extract_metadata,
+    generate_code_stream,
+    execute_code,
+    package_zip,
+    load_manifest,
+    fix_code_stream,
+    CodeExecutionError,
+)
 
-# State
-_last_workdir = None
-_last_html_files = []
+st.set_page_config(
+    page_title="CSV Auto-Analyzer",
+    page_icon="📊",
+    layout="wide",
+)
 
 # ---------------------------------------------------------------------------
 # i18n
 # ---------------------------------------------------------------------------
 LANGS = {
     "English": {
-        "title": "# CSV Auto-Analyzer",
-        "desc": "Upload a CSV to automatically generate an interactive analysis dashboard.\nClaude Code CLI understands your data structure and creates optimized Plotly visualizations.",
+        "title": "CSV Auto-Analyzer",
+        "desc": "Upload a CSV to automatically generate an interactive analysis dashboard powered by Claude Code CLI.",
         "csv_label": "CSV File",
         "lang_label": "Language",
-        "btn_start": "Start Analysis",
-        "btn_cancel": "Cancel",
-        "log_label": "Progress",
-        "log_placeholder": "Upload a CSV and click 'Start Analysis'...",
-        "zip_label": "Download ZIP (for sharing)",
-        "btn_dashboard": "Open Dashboard",
+        "btn_start": "🚀 Start Analysis",
+        "zip_label": "📦 Download ZIP",
         "no_file": "Please upload a CSV file.",
+        "step_read": "Reading CSV...",
+        "step_generate": "Generating analysis code with Claude Code CLI...",
+        "step_execute": "Executing analysis code...",
+        "step_zip": "Creating ZIP...",
+        "step_fix": "Auto-fixing code...",
+        "done": "Done!",
+        "home": "Home",
+        "charts": "Charts",
     },
     "Japanese": {
-        "title": "# CSV自動分析ツール",
-        "desc": "CSVをアップロードするだけで、データに最適化されたインタラクティブ分析ダッシュボードを自動生成します。\nClaude Code CLIがデータの構造と意味を理解し、Plotlyグラフ群をHTMLで出力します。",
+        "title": "CSV自動分析ツール",
+        "desc": "CSVをアップロードするだけで、Claude Code CLIがデータ構造を理解し、最適なダッシュボードを自動生成します。",
         "csv_label": "CSVファイル",
         "lang_label": "言語",
-        "btn_start": "分析開始",
-        "btn_cancel": "キャンセル",
-        "log_label": "進捗ログ",
-        "log_placeholder": "CSVをアップロードして「分析開始」を押してください...",
-        "zip_label": "分析結果（ZIP）- 共有用",
-        "btn_dashboard": "ダッシュボードを開く",
+        "btn_start": "🚀 分析開始",
+        "zip_label": "📦 ZIPダウンロード",
         "no_file": "CSVファイルをアップロードしてください。",
+        "step_read": "CSVを読み込み中...",
+        "step_generate": "Claude Code CLIで分析コードを生成中...",
+        "step_execute": "分析コードを実行中...",
+        "step_zip": "ZIPファイルを作成中...",
+        "step_fix": "コードを自動修正中...",
+        "done": "完了！",
+        "home": "ホーム",
+        "charts": "チャート",
     },
 }
 
 
+def get_lang():
+    return LANGS.get(st.session_state.get("lang", "English"), LANGS["English"])
+
+
 # ---------------------------------------------------------------------------
-# Analysis pipeline (same pattern as working test_app.py)
+# Chart renderer
 # ---------------------------------------------------------------------------
 
-def analyze(csv_file, lang):
-    global _last_workdir, _last_html_files
-    _last_workdir = None
-    _last_html_files = []
-    L = LANGS.get(lang, LANGS["English"])
+def render_chart_spec(spec: dict):
+    """Render a chart specification using the appropriate Streamlit API."""
+    chart_type = spec.get("type", "plotly")
 
-    if csv_file is None:
-        yield L["no_file"], None, gr.update(visible=False)
+    if chart_type == "metric":
+        _render_metrics(spec)
+    elif chart_type == "dataframe":
+        _render_dataframe(spec)
+    elif chart_type == "plotly":
+        _render_plotly(spec)
+    elif chart_type in ("bar_chart", "line_chart", "area_chart", "scatter_chart"):
+        _render_native(spec)
+    else:
+        st.warning(f"Unknown chart type: {chart_type}")
+
+
+def _render_metrics(spec: dict):
+    """Render metric cards."""
+    metrics = spec.get("metrics", [])
+    if not metrics:
+        return
+    cols = st.columns(min(len(metrics), 4))
+    for i, m in enumerate(metrics):
+        with cols[i % len(cols)]:
+            st.metric(
+                label=m.get("label", ""),
+                value=m.get("value", ""),
+                delta=m.get("delta"),
+            )
+
+
+def _render_dataframe(spec: dict):
+    """Render a data table."""
+    data = spec.get("data")
+    if data:
+        df = pd.DataFrame(data)
+        st.dataframe(df, use_container_width=True)
+
+
+def _render_plotly(spec: dict):
+    """Render a Plotly chart from JSON."""
+    plotly_json = spec.get("plotly_json")
+    if not plotly_json:
+        return
+    if isinstance(plotly_json, str):
+        fig = pio.from_json(plotly_json)
+    else:
+        fig = pio.from_json(json.dumps(plotly_json))
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def _render_native(spec: dict):
+    """Render a Streamlit native chart."""
+    data = spec.get("data")
+    if not data:
+        return
+    df = pd.DataFrame(data)
+    params = spec.get("params", {})
+
+    chart_type = spec["type"]
+    kwargs = {}
+
+    if params.get("x"):
+        kwargs["x"] = params["x"]
+    if params.get("y"):
+        kwargs["y"] = params["y"]
+    if params.get("color"):
+        kwargs["color"] = params["color"]
+
+    if chart_type == "bar_chart":
+        if params.get("horizontal"):
+            kwargs["horizontal"] = True
+        if params.get("stack"):
+            kwargs["stack"] = params["stack"]
+        st.bar_chart(df, **kwargs)
+    elif chart_type == "line_chart":
+        st.line_chart(df, **kwargs)
+    elif chart_type == "area_chart":
+        st.area_chart(df, **kwargs)
+    elif chart_type == "scatter_chart":
+        if params.get("size"):
+            kwargs["size"] = params["size"]
+        st.scatter_chart(df, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Chart page (renders a single chart spec from file)
+# ---------------------------------------------------------------------------
+
+def render_chart_page(chart_info: dict, workdir: str):
+    """Load and render a chart spec file."""
+    output_dir = os.path.join(workdir, "output")
+    filepath = os.path.join(output_dir, chart_info["file"])
+
+    if not os.path.exists(filepath):
+        st.error(f"File not found: {chart_info['file']}")
         return
 
-    log = ""
+    st.header(chart_info.get("title", chart_info["file"]))
+    if chart_info.get("description"):
+        st.caption(chart_info["description"])
+
+    with open(filepath, "r", encoding="utf-8") as f:
+        spec = json.load(f)
+
+    render_chart_spec(spec)
+
+
+# ---------------------------------------------------------------------------
+# Home page
+# ---------------------------------------------------------------------------
+
+def page_home():
+    L = get_lang()
+
+    with st.sidebar:
+        csv_file = st.file_uploader(L["csv_label"], type=["csv"])
+        st.selectbox(L["lang_label"], list(LANGS.keys()), key="lang")
+        start = st.button(L["btn_start"], type="primary", use_container_width=True)
+
+        if "zip_path" in st.session_state and st.session_state.zip_path:
+            st.divider()
+            with open(st.session_state.zip_path, "rb") as f:
+                st.download_button(
+                    L["zip_label"],
+                    f.read(),
+                    file_name="analysis.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
+
+    st.title(L["title"])
+    st.markdown(L["desc"])
+
+    if not start:
+        return
+
+    if csv_file is None:
+        st.warning(L["no_file"])
+        return
+
+    lang = st.session_state.get("lang", "English")
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".csv")
+    tmp.write(csv_file.getvalue())
+    tmp.close()
+    csv_path = tmp.name
 
     try:
-        # Step 1: Read CSV
-        log += "📊 Reading CSV...\n" if lang == "English" else "📊 CSVを読み込み中...\n"
-        yield log, None, gr.update(visible=False)
+        _run_analysis(csv_path, lang, L)
+        st.rerun()
+    except Exception as e:
+        st.error(f"❌ {e}")
+    finally:
+        os.unlink(csv_path)
 
-        metadata_json = extract_metadata(csv_file)
+
+def _run_analysis(csv_path: str, lang: str, L: dict):
+    """Run the full analysis pipeline."""
+
+    with st.status(L["step_read"], expanded=True) as status:
+        st.write(f"📊 {L['step_read']}")
+        metadata_json = extract_metadata(csv_path)
         meta = json.loads(metadata_json)
-        rows, cols = meta["rows"], meta["columns"]
-        if lang == "English":
-            log += f"   → Detected {rows} rows × {cols} columns\n"
-        else:
-            log += f"   → {rows}行 × {cols}列 のデータを検出\n"
-        yield log, None, gr.update(visible=False)
 
-        # Step 2: Claude CLI streaming
-        if lang == "English":
-            log += "\n🤖 Generating analysis code with Claude Code CLI...\n"
-        else:
-            log += "\n🤖 Claude Code CLIで分析コードを生成中...\n"
-        yield log, None, gr.update(visible=False)
+        c1, c2 = st.columns(2)
+        c1.metric("Rows", f"{meta['rows']:,}")
+        c2.metric("Columns", meta["columns"])
 
+        status.update(label=L["step_generate"])
+        st.write(f"🤖 {L['step_generate']}")
+        progress = st.empty()
         code = None
-        for status, result_code in generate_code_stream(metadata_json, lang=lang):
-            yield log + status + "\n", None, gr.update(visible=False)
+        for stat, result_code in generate_code_stream(metadata_json, lang=lang):
+            progress.text(stat)
             if result_code is not None:
                 code = result_code
+        progress.empty()
 
         if code is None:
             raise RuntimeError("No code was generated.")
 
-        code_lines = code.count("\n") + 1
-        if lang == "English":
-            log += f"   → Generated {code_lines} lines of code\n"
-        else:
-            log += f"   → {code_lines}行のコードが生成されました\n"
-        yield log, None, gr.update(visible=False)
+        st.write(f"   → {code.count(chr(10)) + 1} lines of code generated")
 
-        # Step 3: Execute (with auto-retry on failure)
         max_retries = 2
         for attempt in range(max_retries + 1):
-            if lang == "English":
-                log += "\n⚙️ Executing analysis code...\n"
-            else:
-                log += "\n⚙️ 分析コードを実行中...\n"
-            yield log, None, gr.update(visible=False)
+            status.update(label=L["step_execute"])
+            st.write(f"⚙️ {L['step_execute']}")
 
             try:
-                workdir = execute_code(code, csv_file)
-                break  # success
+                workdir = execute_code(code, csv_path)
+                break
             except CodeExecutionError as exc:
                 if attempt >= max_retries:
-                    raise RuntimeError(f"Code execution failed after {max_retries + 1} attempts:\n{exc.stderr}")
+                    raise RuntimeError(
+                        f"Code execution failed after {max_retries + 1} attempts:\n{exc.stderr}"
+                    )
 
-                if lang == "English":
-                    log += f"\n⚠️ Execution error (attempt {attempt + 1}/{max_retries + 1}). Auto-fixing...\n"
-                else:
-                    log += f"\n⚠️ 実行エラー（{attempt + 1}/{max_retries + 1}回目）。自動修正中...\n"
-                yield log, None, gr.update(visible=False)
-
+                st.warning(f"Attempt {attempt + 1}/{max_retries + 1} failed. {L['step_fix']}")
+                fix_progress = st.empty()
                 fixed_code = None
-                for status, result_code in fix_code_stream(exc.code, exc.stderr, lang=lang):
-                    yield log + status + "\n", None, gr.update(visible=False)
+                for stat, result_code in fix_code_stream(exc.code, exc.stderr, lang=lang):
+                    fix_progress.text(stat)
                     if result_code is not None:
                         fixed_code = result_code
+                fix_progress.empty()
 
                 if fixed_code is None:
                     raise RuntimeError("Auto-fix failed: no code returned.")
-
                 code = fixed_code
-                code_lines = code.count("\n") + 1
-                if lang == "English":
-                    log += f"   → Fixed code: {code_lines} lines\n"
-                else:
-                    log += f"   → 修正コード: {code_lines}行\n"
-                yield log, None, gr.update(visible=False)
 
-        html_files = sorted(f for f in os.listdir(workdir) if f.endswith(".html"))
-        if lang == "English":
-            log += f"   → Generated {len(html_files)} HTML files\n"
-        else:
-            log += f"   → {len(html_files)}個のHTMLファイルが生成されました\n"
-        yield log, None, gr.update(visible=False)
+        manifest = load_manifest(workdir)
+        st.write(f"   → {len(manifest)} charts generated")
 
-        # Step 4: ZIP
-        if lang == "English":
-            log += "\n📦 Creating ZIP...\n"
-        else:
-            log += "\n📦 ZIPファイルを作成中...\n"
-        yield log, None, gr.update(visible=False)
-
+        status.update(label=L["step_zip"])
         zip_path = package_zip(workdir)
         zip_size_mb = os.path.getsize(zip_path) / (1024 * 1024)
-        log += f"   → analysis.zip ({zip_size_mb:.1f}MB)\n"
+        st.write(f"📦 analysis.zip ({zip_size_mb:.1f}MB)")
 
-        _last_workdir = workdir
-        _last_html_files = html_files
+        st.session_state.workdir = workdir
+        st.session_state.manifest = manifest
+        st.session_state.zip_path = zip_path
 
-        if lang == "English":
-            log += "\n✅ Done! Open the dashboard or download the ZIP.\n"
-        else:
-            log += "\n✅ 完了！ダッシュボードを開くか、ZIPをダウンロードしてください。\n"
-        log += "\n📊 http://127.0.0.1:7860/dashboard/"
-
-        yield log, zip_path, gr.update(visible=True)
-
-    except Exception as e:
-        log += f"\n❌ Error: {e}"
-        yield log, None, gr.update(visible=False)
+        status.update(label=f"✅ {L['done']}", state="complete", expanded=False)
 
 
 # ---------------------------------------------------------------------------
-# FastAPI app + dashboard routes
+# Build navigation dynamically
 # ---------------------------------------------------------------------------
 
-fastapi_app = FastAPI()
+def build_pages():
+    """Build page list based on current session state."""
+    L = get_lang()
 
+    home = st.Page(page_home, title=L["home"], icon="🏠", default=True)
 
-@fastapi_app.get("/dashboard/")
-@fastapi_app.get("/dashboard/{filename}")
-async def serve_dashboard(filename: str = None):
-    if not _last_workdir or not _last_html_files:
-        return HTMLResponse(
-            "<h2>Analysis not yet complete.</h2><p><a href='/'>Upload a CSV to start.</a></p>",
-            status_code=404,
+    manifest = st.session_state.get("manifest")
+    workdir = st.session_state.get("workdir")
+
+    if not manifest or not workdir:
+        return [home]
+
+    sections = defaultdict(list)
+    for chart in manifest:
+        section = chart.get("section", L["charts"]) or L["charts"]
+        page = st.Page(
+            partial(render_chart_page, chart, workdir),
+            title=chart.get("title", chart["file"]),
+            url_path=chart["file"].replace(".json", ""),
         )
+        sections[section].append(page)
 
-    if not filename:
-        filename = "00_dashboard.html" if "00_dashboard.html" in _last_html_files else _last_html_files[0]
+    nav = {"": [home]}
+    for section, pages in sections.items():
+        nav[section] = pages
 
-    path = os.path.join(_last_workdir, filename)
-    if not os.path.exists(path):
-        return HTMLResponse(f"<h2>{filename} not found.</h2>", status_code=404)
-
-    with open(path, "r", encoding="utf-8") as f:
-        html = f.read()
-
-    for hf in _last_html_files:
-        html = html.replace(f'href="{hf}"', f'href="/dashboard/{hf}"')
-
-    return HTMLResponse(html)
+    return nav
 
 
-# ---------------------------------------------------------------------------
-# Gradio UI
-# ---------------------------------------------------------------------------
-
-with gr.Blocks(title="CSV Auto-Analyzer") as gr_app:
-    md_title = gr.Markdown(LANGS["English"]["title"])
-    md_desc = gr.Markdown(LANGS["English"]["desc"])
-
-    with gr.Row():
-        with gr.Column(scale=1):
-            csv_input = gr.File(
-                label="CSV File",
-                file_types=[".csv"],
-                type="filepath",
-            )
-            lang_input = gr.Dropdown(
-                label="Language",
-                choices=list(LANGS.keys()),
-                value="English",
-            )
-            with gr.Row():
-                analyze_btn = gr.Button("Start Analysis", variant="primary", size="lg")
-                cancel_btn = gr.Button("Cancel", variant="stop", size="lg")
-
-        with gr.Column(scale=2):
-            log_output = gr.Textbox(
-                label="Progress",
-                lines=14,
-                interactive=False,
-                placeholder="Upload a CSV and click 'Start Analysis'...",
-            )
-            with gr.Row(visible=False) as result_row:
-                open_link = gr.HTML(
-                    '<a href="/dashboard/" target="_blank" '
-                    'style="display:inline-block;padding:10px 24px;background:#2563eb;color:#fff;'
-                    'border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">'
-                    '📊 Open Dashboard</a>'
-                )
-            zip_output = gr.File(label="Download ZIP (for sharing)", interactive=False)
-
-    # Update UI language
-    def update_ui_lang(lang):
-        L = LANGS.get(lang, LANGS["English"])
-        btn_html = (
-            f'<a href="/dashboard/" target="_blank" '
-            f'style="display:inline-block;padding:10px 24px;background:#2563eb;color:#fff;'
-            f'border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">'
-            f'📊 {L["btn_dashboard"]}</a>'
-        )
-        return (
-            gr.update(value=L["title"]),
-            gr.update(value=L["desc"]),
-            gr.update(label=L["csv_label"]),
-            gr.update(label=L["lang_label"]),
-            gr.update(value=L["btn_start"]),
-            gr.update(value=L["btn_cancel"]),
-            gr.update(label=L["log_label"], placeholder=L["log_placeholder"]),
-            gr.update(label=L["zip_label"]),
-            gr.update(value=btn_html),
-        )
-
-    lang_input.change(
-        fn=update_ui_lang,
-        inputs=[lang_input],
-        outputs=[md_title, md_desc, csv_input, lang_input, analyze_btn, cancel_btn, log_output, zip_output, open_link],
-    )
-
-    # Start analysis
-    analyze_event = analyze_btn.click(
-        fn=analyze,
-        inputs=[csv_input, lang_input],
-        outputs=[log_output, zip_output, result_row],
-        show_progress="full",
-        show_progress_on=[log_output],
-    )
-
-    # Cancel
-    cancel_btn.click(fn=None, cancels=[analyze_event])
-
-
-# Mount Gradio onto FastAPI
-app = gr.mount_gradio_app(fastapi_app, gr_app, path="/")
-
-if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=7860)
+pages = build_pages()
+pg = st.navigation(pages, position="sidebar")
+pg.run()

@@ -32,11 +32,14 @@ def extract_metadata(csv_path: str) -> str:
     }
 
     # --- Auto-detect date columns ---
+    import warnings
     date_cols: set[str] = set()
     for col in df.columns:
         if df[col].dtype == "object":
             try:
-                parsed = pd.to_datetime(df[col], infer_datetime_format=True, errors="coerce")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    parsed = pd.to_datetime(df[col], errors="coerce", format="mixed")
                 if parsed.notna().sum() > len(df) * 0.5:
                     date_cols.add(col)
             except Exception:
@@ -52,17 +55,21 @@ def extract_metadata(csv_path: str) -> str:
 
         if col in date_cols:
             info["detected_type"] = "datetime"
-            parsed = pd.to_datetime(df[col], errors="coerce")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                parsed = pd.to_datetime(df[col], errors="coerce", format="mixed")
             info["min"] = str(parsed.min())
             info["max"] = str(parsed.max())
 
         elif pd.api.types.is_numeric_dtype(df[col]):
             info["detected_type"] = "numeric"
-            info["min"] = float(df[col].min())
-            info["max"] = float(df[col].max())
-            info["mean"] = round(float(df[col].mean()), 4)
-            info["median"] = round(float(df[col].median()), 4)
-            info["std"] = round(float(df[col].std()), 4)
+            valid = df[col].dropna()
+            if len(valid) > 0:
+                info["min"] = float(valid.min())
+                info["max"] = float(valid.max())
+                info["mean"] = round(float(valid.mean()), 4)
+                info["median"] = round(float(valid.median()), 4)
+                info["std"] = round(float(valid.std()), 4)
 
         elif df[col].dtype == "object":
             nunique = df[col].nunique()
@@ -232,8 +239,11 @@ def execute_code(code: str, csv_path: str) -> str:
     with open(script_path, "w", encoding="utf-8") as f:
         f.write(code)
 
+    output_dir = os.path.join(workdir, "output")
+    os.makedirs(output_dir, exist_ok=True)
+
     result = subprocess.run(
-        ["python3", script_path, csv_dest],
+        ["python3", script_path, csv_dest, output_dir],
         cwd=workdir,
         capture_output=True,
         text=True,
@@ -369,18 +379,37 @@ def fix_code_stream(
 # 4. ZIP packaging
 # ---------------------------------------------------------------------------
 
+def load_manifest(workdir: str) -> list[dict]:
+    """Load manifest.json from the output directory and return chart list."""
+    output_dir = os.path.join(workdir, "output")
+    manifest_path = os.path.join(output_dir, "manifest.json")
+
+    if not os.path.exists(manifest_path):
+        # Fallback: build manifest from JSON files
+        json_files = sorted(f for f in os.listdir(output_dir) if f.endswith(".json"))
+        if not json_files:
+            raise RuntimeError("No JSON chart files were generated.")
+        return [{"file": f, "title": f.replace(".json", ""), "description": "", "section": ""} for f in json_files]
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    return data.get("charts", [])
+
+
 def package_zip(workdir: str) -> str:
-    """ZIP all HTML files in workdir"""
-    html_files = sorted(
-        f for f in os.listdir(workdir) if f.endswith(".html")
+    """ZIP all JSON chart files in workdir/output"""
+    output_dir = os.path.join(workdir, "output")
+    json_files = sorted(
+        f for f in os.listdir(output_dir) if f.endswith(".json")
     )
 
-    if not html_files:
-        raise RuntimeError("No HTML files were generated.")
+    if not json_files:
+        raise RuntimeError("No JSON chart files were generated.")
 
     zip_path = os.path.join(workdir, "analysis.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fname in html_files:
-            zf.write(os.path.join(workdir, fname), fname)
+        for fname in json_files:
+            zf.write(os.path.join(output_dir, fname), fname)
 
     return zip_path

@@ -9,14 +9,12 @@ authors = [
     { name = "noviq-ai" },
 ]
 dependencies = [
-    "gradio>=5.0",
+    "streamlit>=1.36",
     "pandas",
     "plotly",
     "numpy",
     "scipy",
     "Pillow",
-    "uvicorn",
-    "fastapi",
 ]
 
 [project.urls]
